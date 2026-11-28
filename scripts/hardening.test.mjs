@@ -636,6 +636,12 @@ test('run --at, --mutation and --script make that evidence without a dirty tree 
   fs.rmSync(path.join(wt, 'p.sh'));
   // Named only as an argument, the decoy is not what ran.
   assert.throws(() => runLogged(wt, `sh ${script} ${decoy}`, { script: decoy }), /--script .*decoy\.sh is not the file the command runs \(.*proof\.sh\)/);
+  // An option between the interpreter and the file runs something else: stdin, inline code.
+  for (const command of [`sh -s ${script}`, `node --eval=0 -- ${script}`, `python3 -m ${script}`]) assert.throws(() => runLogged(wt, command, { script }), /is not the file the command runs \(none\)/, command);
+  // A quoted path keeps its spaces.
+  const spaced = path.join(control, 'tmp', 'x', 'my proof.sh');
+  write(spaced, 'grep -c bye a.txt\n');
+  assert.equal(runLogged(wt, `sh '${spaced}'`, { script: spaced }).exit, 0);
 });
 
 // A run's hand-back was one free-text event line: it left out the two pushes the run had made and cited its grant by id.

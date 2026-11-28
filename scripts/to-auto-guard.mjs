@@ -37,7 +37,9 @@ const INACTIVE = new Set(['done', 'dry-run', 'stopped']);
 // Shell quoting that splits a word (`pus""h`, `pu\sh`, `'push'`) is removed first, so the rules see the plain spelling.
 // A quoted commit message is prose, dropped before that: `commit -m "never git push from CI"` is no push. A double-quoted
 // one holding `$` or a backtick stays: the shell runs `-m "$(git push)"`.
-const plain = (command) => command.replace(/(\s(?:-m|--message)[=\s]\s*)(?:"(?:[^"\\$`]|\\.)*"|'[^']*')/g, '$1MSG').replace(/["'\\]/g, '');
+const prose = (command) => command.replace(/(\s(?:-m|--message)[=\s]\s*)(?:"(?:[^"\\$`]|\\.)*"|'[^']*')/g, '$1MSG');
+// A line continuation joins its lines first: `gh api \` then `-X POST ...` on the next line is one call.
+const plain = (command) => prose(command).replace(/\\\n/g, ' ').replace(/["'\\]/g, '');
 // `git [global options] <subcommand>`: the subcommand is the first non-option word, so `git stash push` and `git log --grep=push` pass.
 const GIT = String.raw`\bgit\s+(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace))\s+\S+\s+|--?\S+\s+)*`;
 const RAW_WORKTREE = new RegExp(GIT + String.raw`worktree\s+add\b`);
@@ -88,9 +90,17 @@ export const pushRemotes = (command) => [...plain(command).matchAll(PUSH)].map((
   return repo ?? '(default)';
 });
 
-/** A `gh api graphql` call that can write a PR: any mutation (`addComment` takes a PR by node id, naming no PR), or a query
- *  the guard cannot read (a file, stdin, a shell variable). Plain queries stay free. */
-const graphqlPrWrite = (command) => [...command.matchAll(GH_API)].some(([, args]) => /\bgraphql\b/.test(args) && (/\bmutation\b/i.test(args) || /=@|--input\b|\bquery=["']?\$/.test(args)));
+/** A `gh api graphql` call that can write a PR: any mutation (`addComment` takes a PR by node id, naming no PR), or a call
+ *  the guard cannot read end to end (a file, stdin, anything the shell expands). Plain literal queries stay free. Read from
+ *  the raw command to its end, since a quoted query can span lines; single-quoted text is literal, so its `$` is masked. */
+// ponytail: any expansion after the call (`-F n=$N`, a later `echo $X`) counts too; a literal query with literal variables passes.
+function graphqlPrWrite(command) {
+  const text = prose(command).replace(/\\\n/g, ' ').replace(/'([^']*)'/g, (_, s) => s.replace(/[$`]/g, '_')).replace(/["\\]/g, '');
+  return [...text.matchAll(/\bgh\s+api\b/g)].some(({ index }) => {
+    const rest = text.slice(index);
+    return /\bgraphql\b/.test(rest.split(/[;&|\n]/)[0]) && /\bmutation\b|=@|--input\b|[$`]/i.test(rest);
+  });
+}
 
 /** Keep what the owner typed, for goal.mjs to check quotations against. Appended only here, by the harness's own hook. */
 function recordOwner(id, prompt) {
@@ -117,10 +127,13 @@ async function releaseIfFinished(id, cwd) {
     const { stateDir } = await import('./goal.mjs');
     const runs = JSON.parse(fs.readFileSync(path.join(stateDir(cwd), 'runs.json'), 'utf8'));
     const markedAt = Date.parse(fs.readFileSync(marker, 'utf8').trim()) - 1000;
-    if (!Array.isArray(runs) || !doneSince(runs, id, Number.isNaN(markedAt) ? 0 : markedAt) || runs.some((r) => r.agent === id && !INACTIVE.has(r.status))) return;
-    // This session's run finished and it owns no active one: the next run starts clean, even while another session's run is
-    // active, so a finished run's words and effects never grant the next. Every caller marks again right after, so the new
-    // mark's time is later than the finished run and the next hook event does not clear the new words. An adopted run is active.
+    const reads = (r) => !INACTIVE.has(r.status) && (r.agent === id || (r.priorAgents ?? []).includes(id));
+    if (!Array.isArray(runs) || !doneSince(runs, id, Number.isNaN(markedAt) ? 0 : markedAt) || runs.some(reads)) return;
+    // This session's run finished and no active run reads its files: the next run starts clean, even while another session's
+    // run is active, so a finished run's words and effects never grant the next. Every caller marks again right after, so the
+    // new mark's time is later than the finished run and the next hook event does not clear the new words.
+    // ponytail: a run another session adopted from this one reads these files (its grants, its hand-back), so they stay until
+    // it ends and this session's next run sees them too; per-run files if that matters.
     for (const file of [marker, `${marker}.owner.jsonl`, `${marker}.effects.jsonl`]) fs.rmSync(file, { force: true });
   } catch {}
 }
@@ -264,9 +277,9 @@ async function main() {
     // Only a run this session registered or adopted lends its grants: another session's run never does.
     const mine = active.filter((r) => r.agent === id);
     // A grant counts only while its quote is still the owner's words naming the target: runs.json can be edited by hand.
-    const covers = (r, target) => (r.grants ?? []).some((g) => (g.paths?.includes(target) || (target.startsWith('push:') && g.paths?.includes('push:*'))) && stands(r, g));
+    const covers = (r, target) => (r.grants ?? []).some((g) => (g.paths?.includes(target) || (target.startsWith('push:') && g.paths?.includes('push:*'))) && stands(r, g, target));
     const command = input.tool_name === 'Bash' ? String(input.tool_input?.command ?? '') : '';
-    const wanted = [...pushRemotes(command).map((remote) => `push:${remote}`), ...(PR_WRITE.test(plain(command)) || ghApiWrites(plain(command), /\/pulls\b/) || graphqlPrWrite(plain(command)) ? ['pr'] : [])];
+    const wanted = [...pushRemotes(command).map((remote) => `push:${remote}`), ...(PR_WRITE.test(plain(command)) || ghApiWrites(plain(command), /\/pulls\b/) || graphqlPrWrite(command) ? ['pr'] : [])];
     if (wanted.length && !mine.length) {
       deny(`to-auto: this session owns no active run, so ${wanted.join(', ')} has no grant: register its run (\`goal.mjs init\`) or take one over (\`goal.mjs adopt <slug> --agent ${id} --harness <name>\`) first.`);
       return;

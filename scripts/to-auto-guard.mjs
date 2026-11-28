@@ -62,8 +62,9 @@ function ghApiWrites(command, only = /(?:)/) {
 
 const sessions = () => process.env.TO_AUTO_SESSIONS || path.join(os.homedir(), '.local', 'state', 'to-auto-sessions');
 
-// git push options whose value is the next word.
-const PUSH_VALUE_OPTIONS = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
+// git push options whose value is the next word (`git push -h`: the ones shown with a value but no `=`).
+const PUSH_LONG_VALUE = ['--push-option', '--receive-pack', '--exec', '--repo', '--recurse-submodules'];
+const PUSH_VALUE_OPTIONS = new Set(['-o', ...PUSH_LONG_VALUE]);
 /** The remotes a command pushes to, in git's order: the first positional word after `push`, else `--repo`. With neither,
  *  git picks one from config (pushRemote, pushDefault, the branch's remote) that the hook cannot see reliably:
  *  `(default)`, which only `push:*` covers, so a run names its remote. */
@@ -78,13 +79,18 @@ export const pushRemotes = (command) => [...plain(command).matchAll(PUSH)].map((
       if (w === '--repo') repo = words[i + 1] ?? null;
       i++;
     } else if (w.startsWith('--repo=')) repo = w.slice('--repo='.length);
+    // git reads `--push-o lab` as `--push-option lab`: which option an abbreviation names is git's call, so no grant covers it.
+    else if (/^--[^=]+$/.test(w) && PUSH_LONG_VALUE.some((o) => o.startsWith(w))) return '(abbreviated option)';
+    // -o is the one short option with a value: `-fo lab` takes the next word, `-folab` the rest of the cluster.
+    else if (/^-[^-]/.test(w)) { if (w.indexOf('o', 1) === w.length - 1) i++; }
     else if (!w.startsWith('-')) return w;
   }
   return repo ?? '(default)';
 });
 
-/** A `gh api graphql` call that can write a PR: a mutation on one, or a query the guard cannot read (a file, stdin). */
-const graphqlPrWrite = (command) => [...command.matchAll(GH_API)].some(([, args]) => /\bgraphql\b/.test(args) && ((/\bmutation\b/i.test(args) && /pullrequest/i.test(args)) || /=@|--input\b/.test(args)));
+/** A `gh api graphql` call that can write a PR: any mutation (`addComment` takes a PR by node id, naming no PR), or a query
+ *  the guard cannot read (a file, stdin, a shell variable). Plain queries stay free. */
+const graphqlPrWrite = (command) => [...command.matchAll(GH_API)].some(([, args]) => /\bgraphql\b/.test(args) && (/\bmutation\b/i.test(args) || /=@|--input\b|\bquery=["']?\$/.test(args)));
 
 /** Keep what the owner typed, for goal.mjs to check quotations against. Appended only here, by the harness's own hook. */
 function recordOwner(id, prompt) {
@@ -111,7 +117,10 @@ async function releaseIfFinished(id, cwd) {
     const { stateDir } = await import('./goal.mjs');
     const runs = JSON.parse(fs.readFileSync(path.join(stateDir(cwd), 'runs.json'), 'utf8'));
     const markedAt = Date.parse(fs.readFileSync(marker, 'utf8').trim()) - 1000;
-    if (!Array.isArray(runs) || !finished(runs, id, Number.isNaN(markedAt) ? 0 : markedAt)) return;
+    if (!Array.isArray(runs) || !doneSince(runs, id, Number.isNaN(markedAt) ? 0 : markedAt) || runs.some((r) => r.agent === id && !INACTIVE.has(r.status))) return;
+    // This session's run finished and it owns no active one: the next run starts clean, even while another session's run is
+    // active, so a finished run's words and effects never grant the next. Every caller marks again right after, so the new
+    // mark's time is later than the finished run and the next hook event does not clear the new words. An adopted run is active.
     for (const file of [marker, `${marker}.owner.jsonl`, `${marker}.effects.jsonl`]) fs.rmSync(file, { force: true });
   } catch {}
 }
@@ -131,10 +140,11 @@ function mark(id) {
 
 /** Release after a run acquired by this session since its mark finishes, with no run still active. */
 function finished(runs, id, markedAt) {
-  // Only a finished run releases the session: stopping one ("objective does not fit") must not open a way around it.
-  const mine = (r) => r.agent === id && Date.parse(r.adoptedAt ?? r.started) >= markedAt && (r.status === 'done' || r.status === 'dry-run');
-  return runs.some(mine) && !runs.some((r) => !INACTIVE.has(r.status));
+  return doneSince(runs, id, markedAt) && !runs.some((r) => !INACTIVE.has(r.status));
 }
+
+// Only a finished run releases the session: stopping one ("objective does not fit") must not open a way around it.
+const doneSince = (runs, id, markedAt) => runs.some((r) => r.agent === id && Date.parse(r.adoptedAt ?? r.started) >= markedAt && (r.status === 'done' || r.status === 'dry-run'));
 
 /** What the pipeline says about this call: 'worktree' (always denied), 'helper agent', 'command' or 'tracker write'
  *  (denied while no run is active), or null. Pure: it never needs the run registry. */

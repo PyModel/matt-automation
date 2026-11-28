@@ -629,7 +629,13 @@ test('run --at, --mutation and --script make that evidence without a dirty tree 
   // --script keeps the file the command runs, never another one.
   const decoy = path.join(control, 'tmp', 'x', 'decoy.sh');
   write(decoy, 'true\n');
-  assert.throws(() => runLogged(wt, `sh ${script}`, { script: decoy }), /--script .*decoy\.sh is not in the command/);
+  assert.throws(() => runLogged(wt, `sh ${script}`, { script: decoy }), /--script .*decoy\.sh is not the file the command runs/);
+  // A scratch tree resolves a relative script against itself, not this worktree: --at and --mutation need its absolute path.
+  write(path.join(wt, 'p.sh'), 'grep -c bye a.txt\n');
+  assert.throws(() => runLogged(wt, 'sh p.sh', { at: 'HEAD', script: path.join(wt, 'p.sh') }), /by its absolute path, since --at and --mutation run in a scratch tree/);
+  fs.rmSync(path.join(wt, 'p.sh'));
+  // Named only as an argument, the decoy is not what ran.
+  assert.throws(() => runLogged(wt, `sh ${script} ${decoy}`, { script: decoy }), /--script .*decoy\.sh is not the file the command runs \(.*proof\.sh\)/);
 });
 
 // A run's hand-back was one free-text event line: it left out the two pushes the run had made and cited its grant by id.

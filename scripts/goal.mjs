@@ -716,7 +716,7 @@ export function ownerWords(entry, sessions = sessionsDir()) {
     for (const line of lines) {
       try {
         const { at, text } = JSON.parse(line);
-        if (typeof text === 'string' && text.trim()) kept.push({ source: `owner ${at}`, text });
+        if (typeof text === 'string' && text.trim()) kept.push({ source: `owner ${at}`, text, at });
       } catch { /* a torn line is no words */ }
     }
   }
@@ -745,22 +745,56 @@ const NAMES_ANY_REMOTE = /\b(?:any|every|all)\s+(?:of\s+the\s+)?remotes?\b|\bany
 const GRANT_TARGET = /^(?:push:(?:\*|[\w.-]+)|pr)$/;
 const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// ponytail: a negation in the four words before the quote (same sentence) or in its first three words reads as a
-// prohibition; one further away ("do not, under any circumstances, push") still passes. The owner reads every grant at hand-back.
+// ponytail: a negation in the four words before the quote, in its first three words, or a bare one ("do not", "never") that
+// leads the sentence into it ("do not, under any circumstances, push") reads as a prohibition; wording past that ("I would
+// rather you did not push") still passes. The owner reads every grant at hand-back.
 const NEGATION = /\b(?:never|not|no|don't|dont|do not|without|avoid|stop|forbid\w*|mustn't|shouldn't|won't|can't|cannot)\b/;
+const ACTION = /\b(?:push\w*|publish\w*|prs?|pull requests?|merge requests?|ci|pipelines?|workflows?|migrations?|schema|edit\w*|chang\w*|touch\w*|open\w*|merg\w*)\b/;
+const SENTENCES = /[.!?;:]/;
+/** `text` normalized with each line break kept as a sentence end, so a bulleted prompt is one sentence per line. */
+const flat = (text) => norm(text.replace(/\n/g, ' ; '));
+/** Whether a clause says not to before it says what: "never push to lab", not "push to lab without waiting". */
+const negated = (c) => { const m = ACTION.exec(c); return NEGATION.test(m ? c.slice(0, m.index) : c); };
+/** Whether `lead` (a sentence up to some point) ends under a bare negation ("do not, ever,"): one of three words or fewer
+ *  carries over the clauses after it until one names an action or a `but` turns the sentence. */
+function leadingNegation(lead) {
+  let neg = false;
+  for (const [i, c] of lead.split(/(,|\bbut\b)/).entries()) {
+    if (i % 2) { if (c === 'but') neg = false; continue; }
+    if (ACTION.test(c)) neg = false;
+    else if (NEGATION.test(c) && c.trim().split(' ').length <= 3) neg = true;
+  }
+  return neg;
+}
 /** Whether every place the owner wrote `quote` says not to: "never push to origin" grants no `push:origin`. */
 function prohibited(quote, words) {
   const q = norm(quote);
   const at = new RegExp(`(?<![\\w-])${reEscape(q)}(?![\\w-])`, 'g');
   const reads = [];
   for (const { text } of words) {
-    const t = norm(text);
+    const t = flat(text);
     for (const m of t.matchAll(at)) {
-      const before = t.slice(0, m.index).split(/[.!?;:]/).at(-1).split(' ').filter(Boolean).slice(-4).join(' ');
-      reads.push(NEGATION.test(`${before} ${q.split(' ').slice(0, 3).join(' ')}`));
+      const sentence = t.slice(0, m.index).split(SENTENCES).at(-1);
+      const before = sentence.split(' ').filter(Boolean).slice(-4).join(' ');
+      reads.push(NEGATION.test(`${before} ${q.split(' ').slice(0, 3).join(' ')}`) || leadingNegation(sentence));
     }
   }
   return reads.length > 0 && reads.every(Boolean);
+}
+
+/** Whether `text` tells the run not to touch `target`: a clause that names it with a negation, or after one ("do not, ever, push to origin"). */
+function forbids(text, target) {
+  return flat(text).split(SENTENCES).some((sentence) => {
+    const parts = sentence.split(/(,|\bbut\b)/);
+    return parts.some((c, i) => i % 2 === 0 && quoteNames(c, target) && (negated(c) || leadingNegation(parts.slice(0, i).join(''))));
+  });
+}
+
+/** The first owner message sent after the last one holding `quote` that forbids one of `targets`, or null: the owner's
+ *  latest word on a target wins, so "never push to origin" after a grant revokes it and saying it again lifts that. */
+function laterProhibition(quote, targets, words) {
+  const said = words.filter((w) => w.at && ownerQuote(quote, [w], 3)).map((w) => w.at).sort().at(-1);
+  return said ? words.find((w) => w.at > said && targets.some((t) => forbids(w.text, t)))?.source ?? null : null;
 }
 
 /** Whether a recorded grant still reads as the owner's words that name its targets and do not forbid them. The guard
@@ -768,7 +802,7 @@ function prohibited(quote, words) {
 export function grantStands(entry, g) {
   if (typeof g?.quote !== 'string' || !Array.isArray(g.paths)) return false;
   const words = ownerWords(entry);
-  return Boolean(ownerQuote(g.quote, words, 3)) && !prohibited(g.quote, words) && g.paths.every((t) => quoteNames(g.quote, t));
+  return Boolean(ownerQuote(g.quote, words, 3)) && !prohibited(g.quote, words) && !laterProhibition(g.quote, g.paths, words) && g.paths.every((t) => quoteNames(g.quote, t));
 }
 
 /** Whether the owner's quoted words name `target`: the path, its file name or a folder above it, or the word for its class. */
@@ -2194,6 +2228,8 @@ export function grant(repo, slug, targets, quote) {
     const words = ownerWords(entry);
     const source = ownerQuote(quote, words, 3);
     if (source && prohibited(quote, words)) throw new Refusal(`where the owner wrote "${quote}" they said not to (never, don't, no, without...): a prohibition is no grant. Quote words that ask for it; without them it is a blocker for the hand-back`);
+    const revoked = source && laterProhibition(quote, targets, words);
+    if (revoked) throw new Refusal(`after writing "${quote}" the owner said not to (${revoked}): their latest word on a target wins. A grant needs them to ask for it again; until then it is a blocker for the hand-back`);
     if (!source) throw new Refusal(`"${quote}" is not something the owner wrote: a grant quotes at least three words in a row (or a whole message) from ${words[0].source === 'objective' ? 'the objective, the only owner text this harness keeps' : 'a message the owner sent this session'}. A decision or a reading the orchestrator wrote is never a grant; a target nobody granted is a blocker for the hand-back`);
     const unnamed = targets.filter((t) => !quoteNames(quote, t));
     if (unnamed.length) throw new Refusal(`the owner's words "${quote}" do not name ${unnamed.join(', ')}: a grant covers only what it names (the path, its file name or folder; CI, pipeline or workflow for CI files; migration or schema for migrations; push and the remote's name for \`push:<remote>\`, push and \"any remote\" for \`push:*\`; PR for \`pr\`). Unnamed, it is a blocker for the hand-back`);
@@ -2998,6 +3034,14 @@ const logsDir = (cwd) => path.join(git(cwd, ['rev-parse', '--path-format=absolut
  * worktree, so none gets dirty), ending in a footer that records the command, its exit code and the HEAD it ran at.
  * The receipt cites `{ path, sha256 }`; the receipt check re-reads the log, so a validation line is evidence, not prose.
  */
+const INTERPRETER = /^(?:sh|bash|zsh|dash|node|python3?|ruby|perl)$/;
+/** The file a shell command runs: its first word, or the first non-option word after an interpreter. */
+// ponytail: a command that runs its script later in a pipeline or after `cd … &&` is refused; --script needs the file up front.
+function ranFile(command) {
+  const words = command.trim().split(/\s+/).map((w) => w.replace(/^(['"])(.*)\1$/, '$2'));
+  return INTERPRETER.test(path.basename(words[0])) ? words.slice(1).find((w) => !w.startsWith('-')) ?? null : words[0];
+}
+
 export function runLogged(cwd, command, { at = null, mutation = null, script = null } = {}) {
   if (!command.trim()) throw new UsageError('run needs a command after --');
   refuseBlinded(cwd, 'Commit, `goal.mjs worktree return` this worktree, then `worktree get` it again: treehouse slots are then cut under the control plane.');
@@ -3016,7 +3060,9 @@ export function runLogged(cwd, command, { at = null, mutation = null, script = n
   let scratch = null;
   let setup = null;
   if (script !== null) {
-    if (!command.includes(script)) throw new UsageError(`--script ${script} is not in the command: --script names the file the command runs`);
+    const ran = ranFile(command);
+    const scratchRun = at !== null || mutation !== null;
+    if (!ran || (scratchRun && !path.isAbsolute(ran)) || path.resolve(cwd, ran) !== path.resolve(script)) throw new UsageError(`--script ${script} is not the file the command runs (${ran ?? 'none'}): the command starts with the file, or with sh, bash, node, python3 and the file${scratchRun ? ', by its absolute path, since --at and --mutation run in a scratch tree' : ''}`);
     const text = fs.readFileSync(script, 'utf8');
     extra.script = sha256(text);
     preface += `goal.mjs run --script ${path.basename(script)} (sha256 ${extra.script}):\n${text}\n---\n`;

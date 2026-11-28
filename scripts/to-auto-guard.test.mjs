@@ -148,12 +148,16 @@ test('a grant is this session\'s own, names its remote, and never comes from a p
   // Where a push goes without a named remote is git config the hook cannot see: only push:* covers it.
   for (const command of ['git push', 'git push -u', 'git push --repo=origin', 'git push origin --repo=lab']) assert.equal(w.bash(command), 'deny', command);
   assert.equal(w.bash('git push -o ci.skip lab HEAD'), 'allow', 'an option value is not the remote');
+  // git reads `--push-o lab` as `--push-option lab` and `-fo lab` as `-f -o lab`: the remote is origin either way.
+  for (const command of ['git push --push-o lab origin HEAD', 'git push --rep lab', 'git push -fo lab origin HEAD', 'git push -ofoo origin lab', 'git push --recurse-submodules check origin']) assert.equal(w.bash(command), 'deny', command);
+  for (const command of ['git push -f lab HEAD', 'git push -folab lab HEAD', 'git push --recurse-submodules=check lab HEAD']) assert.equal(w.bash(command), 'allow', command);
   // Every PR write needs the pr grant, through gh pr or gh api alike; reading does not.
   for (const command of ['gh pr edit 7 --title x', 'gh pr close 7', 'gh api repos/o/r/pulls -X POST -f title=x', 'gh api -X PUT repos/o/r/pulls/1/merge']) assert.equal(w.bash(command), 'deny', command);
-  for (const command of ['gh api graphql -f query=\'mutation { mergePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }\'', 'gh api graphql -F query=@q.graphql']) assert.equal(w.bash(command), 'deny', command);
+  // addComment takes a PR by node id and names no PR: any mutation needs the pr grant.
+  for (const command of ['gh api graphql -f query=\'mutation { mergePullRequest(input: {pullRequestId: "x"}) { clientMutationId } }\'', 'gh api graphql -f query=\'mutation { addComment(input: {subjectId: "PR_x", body: "c"}) { clientMutationId } }\'', 'gh api graphql -F query=@q.graphql', 'gh api graphql -f query="$Q"']) assert.equal(w.bash(command), 'deny', command);
   for (const command of ['gh pr view 7', 'gh api repos/o/r/pulls/1', 'gh api graphql -f query=\'query { viewer { login } }\'']) assert.equal(w.bash(command), 'allow', command);
   const effects = fs.readFileSync(path.join(w.env.TO_AUTO_SESSIONS, 's1.effects.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l));
-  assert.deepEqual(effects.map((e) => [e.targets.join(), e.runs.join(), e.state]), [['push:lab', 'x', fs.realpathSync(w.env.TO_AUTO_HOME)], ['push:lab', 'x', fs.realpathSync(w.env.TO_AUTO_HOME)]], 'each effect names its run and control plane');
+  assert.deepEqual(effects.map((e) => [e.targets.join(), e.runs.join(), e.state]), Array(5).fill(['push:lab', 'x', fs.realpathSync(w.env.TO_AUTO_HOME)]), 'each allowed push is one effect naming its run and control plane');
   // A command whose targets two runs of the session granted is recorded once per target, under the run that granted it.
   w.goal('init', 'y', 'docs job', '--agent', 's1', '--harness', 'test');
   w.goal('grant', 'y', 'pr', '--', 'For the docs job, open a draft PR');
@@ -193,6 +197,60 @@ test('a new /to-auto after a finished run starts clean: the old run\'s words and
   const kept = fs.readFileSync(path.join(w.env.TO_AUTO_SESSIONS, 's1.owner.jsonl'), 'utf8').trim().split('\n').map((l) => JSON.parse(l).text);
   assert.deepEqual(kept, ['/to-auto second job, local commits only'], 'the next run can quote only what the owner said for it');
   assert.equal(w.bash('git push origin HEAD'), 'deny');
+});
+
+test('a new /to-auto after this session\'s run finished starts clean while another session\'s run keeps the mark; an active run keeps its words', () => {
+  const w = world();
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: '/to-auto first job and push to origin when done' });
+  w.goal('control');
+  w.goal('init', 'a', 'first job', '--agent', 's1', '--harness', 'test');
+  w.goal('grant', 'a', 'push:origin', '--', 'push to origin when done');
+  w.goal('init', 'b', 'other job', '--agent', 'someone-else', '--harness', 'test');
+  assert.equal(w.bash('git push origin HEAD'), 'allow');
+  const store = path.join(w.env.TO_AUTO_SESSIONS, 's1.owner.jsonl');
+  const kept = () => fs.readFileSync(store, 'utf8').trim().split('\n').map((l) => JSON.parse(l).text);
+  // Typed again while its own run is still active, the run keeps the words it was granted by.
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: '/to-auto keep going' });
+  assert.deepEqual(kept(), ['/to-auto first job and push to origin when done', '/to-auto keep going']);
+  assert.equal(w.bash('git push origin HEAD'), 'allow');
+  const runs = path.join(w.env.TO_AUTO_HOME, 'runs.json');
+  const data = JSON.parse(fs.readFileSync(runs, 'utf8'));
+  fs.writeFileSync(path.join(w.env.TO_AUTO_SESSIONS, 's1'), new Date(Date.now() - 10 * 60_000).toISOString());
+  data[0].started = new Date(Date.now() - 5 * 60_000).toISOString();
+  data[0].status = 'done';
+  fs.writeFileSync(runs, JSON.stringify(data));
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: '/to-auto second job, local commits only' });
+  assert.deepEqual(kept(), ['/to-auto second job, local commits only'], 'run a\'s words went, though run b keeps the mark');
+  assert.equal(fs.existsSync(path.join(w.env.TO_AUTO_SESSIONS, 's1.effects.jsonl')), false);
+  assert.equal(fs.existsSync(path.join(w.env.TO_AUTO_SESSIONS, 's1')), true, 'marked again for the new run');
+  assert.equal(w.bash(INCIDENT), 'deny');
+  // The skill loading for that prompt is a second to-auto event: it keeps the words just typed.
+  w.hook({ hook_event_name: 'PreToolUse', tool_name: 'Skill', tool_input: { skill: 'to-auto', args: 'second job' } });
+  assert.deepEqual(kept(), ['/to-auto second job, local commits only'], 'the new run\'s words stay');
+});
+
+test('a later prohibition revokes a grant until the owner asks again, and a negation clauses away still counts', () => {
+  const w = world();
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: '/to-auto ship it and push the branch to the lab remote when green. Do not, under any circumstances whatsoever, push to origin.' });
+  w.goal('control');
+  w.goal('init', 'x', 'ship it', '--agent', 's1', '--harness', 'test');
+  const grant = (...args) => spawnSync(process.execPath, [GOAL, '--repo', w.repo, 'grant', 'x', ...args], { env: w.env, encoding: 'utf8' });
+  assert.match(grant('push:origin', '--', 'push to origin').stderr, /said not to/);
+  w.goal('grant', 'x', 'push:lab', '--', 'push the branch to the lab remote when green');
+  assert.equal(w.bash('git push lab HEAD'), 'allow');
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: 'Wait: no PR, and never push to the lab remote, the CI there is down.' });
+  assert.equal(w.bash('git push lab HEAD'), 'deny', 'the owner\'s later word on lab wins');
+  assert.match(grant('push:lab', '--', 'push the branch to the lab remote when green').stderr, /after writing .* the owner said not to/);
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: 'CI is back: push the branch to the lab remote when green' });
+  assert.equal(w.bash('git push lab HEAD'), 'allow', 'asked again, the grant stands');
+  // A permission with a no elsewhere revokes nothing: a list item, a but, a negation after the action.
+  for (const prompt of ['Docs: push docs to the lab remote\n- no PR', 'Never delete any production data, but push to the lab remote', 'push to the lab remote without waiting for review']) {
+    w.hook({ hook_event_name: 'UserPromptSubmit', prompt });
+    assert.equal(w.bash('git push lab HEAD'), 'allow', prompt);
+  }
+  // and a prohibition-free sentence with the same shape still grants.
+  w.hook({ hook_event_name: 'UserPromptSubmit', prompt: 'Never delete any production data, but push the branch to origin when green' });
+  w.goal('grant', 'x', 'push:origin', '--', 'push the branch to origin when green');
 });
 
 test('the owner store is written only by the prompt hook: a marked session cannot write the sessions folder', () => {

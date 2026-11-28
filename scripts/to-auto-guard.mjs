@@ -37,7 +37,9 @@ const INACTIVE = new Set(['done', 'dry-run', 'stopped']);
 // Shell quoting that splits a word (`pus""h`, `pu\sh`, `'push'`) is removed first, so the rules see the plain spelling.
 // A quoted commit message is prose, dropped before that: `commit -m "never git push from CI"` is no push. A double-quoted
 // one holding `$` or a backtick stays: the shell runs `-m "$(git push)"`.
-const plain = (command) => command.replace(/(\s(?:-m|--message)[=\s]\s*)(?:"(?:[^"\\$`]|\\.)*"|'[^']*')/g, '$1MSG').replace(/["'\\]/g, '');
+const prose = (command) => command.replace(/(\s(?:-m|--message)[=\s]\s*)(?:"(?:[^"\\$`]|\\.)*"|'[^']*')/g, '$1MSG');
+// A line continuation joins its lines first: `gh api \` then `-X POST ...` on the next line is one call.
+const plain = (command) => prose(command).replace(/\\\n/g, ' ').replace(/["'\\]/g, '');
 // `git [global options] <subcommand>`: the subcommand is the first non-option word, so `git stash push` and `git log --grep=push` pass.
 const GIT = String.raw`\bgit\s+(?:(?:-[Cc]|--(?:git-dir|work-tree|namespace))\s+\S+\s+|--?\S+\s+)*`;
 const RAW_WORKTREE = new RegExp(GIT + String.raw`worktree\s+add\b`);
@@ -62,8 +64,9 @@ function ghApiWrites(command, only = /(?:)/) {
 
 const sessions = () => process.env.TO_AUTO_SESSIONS || path.join(os.homedir(), '.local', 'state', 'to-auto-sessions');
 
-// git push options whose value is the next word.
-const PUSH_VALUE_OPTIONS = new Set(['-o', '--push-option', '--receive-pack', '--exec', '--repo']);
+// git push options whose value is the next word (`git push -h`: the ones shown with a value but no `=`).
+const PUSH_LONG_VALUE = ['--push-option', '--receive-pack', '--exec', '--repo', '--recurse-submodules'];
+const PUSH_VALUE_OPTIONS = new Set(['-o', ...PUSH_LONG_VALUE]);
 /** The remotes a command pushes to, in git's order: the first positional word after `push`, else `--repo`. With neither,
  *  git picks one from config (pushRemote, pushDefault, the branch's remote) that the hook cannot see reliably:
  *  `(default)`, which only `push:*` covers, so a run names its remote. */
@@ -78,13 +81,26 @@ export const pushRemotes = (command) => [...plain(command).matchAll(PUSH)].map((
       if (w === '--repo') repo = words[i + 1] ?? null;
       i++;
     } else if (w.startsWith('--repo=')) repo = w.slice('--repo='.length);
+    // git reads `--push-o lab` as `--push-option lab`: which option an abbreviation names is git's call, so no grant covers it.
+    else if (/^--[^=]+$/.test(w) && PUSH_LONG_VALUE.some((o) => o.startsWith(w))) return '(abbreviated option)';
+    // -o is the one short option with a value: `-fo lab` takes the next word, `-folab` the rest of the cluster.
+    else if (/^-[^-]/.test(w)) { if (w.indexOf('o', 1) === w.length - 1) i++; }
     else if (!w.startsWith('-')) return w;
   }
   return repo ?? '(default)';
 });
 
-/** A `gh api graphql` call that can write a PR: a mutation on one, or a query the guard cannot read (a file, stdin). */
-const graphqlPrWrite = (command) => [...command.matchAll(GH_API)].some(([, args]) => /\bgraphql\b/.test(args) && ((/\bmutation\b/i.test(args) && /pullrequest/i.test(args)) || /=@|--input\b/.test(args)));
+/** A `gh api graphql` call that can write a PR: any mutation (`addComment` takes a PR by node id, naming no PR), or a call
+ *  the guard cannot read end to end (a file, stdin, anything the shell expands). Plain literal queries stay free. Read from
+ *  the raw command to its end, since a quoted query can span lines; single-quoted text is literal, so its `$` is masked. */
+// ponytail: any expansion after the call (`-F n=$N`, a later `echo $X`) counts too; a literal query with literal variables passes.
+function graphqlPrWrite(command) {
+  const text = prose(command).replace(/\\\n/g, ' ').replace(/'([^']*)'/g, (_, s) => s.replace(/[$`]/g, '_')).replace(/["\\]/g, '');
+  return [...text.matchAll(/\bgh\s+api\b/g)].some(({ index }) => {
+    const rest = text.slice(index);
+    return /\bgraphql\b/.test(rest.split(/[;&|\n]/)[0]) && /\bmutation\b|=@|--input\b|[$`]/i.test(rest);
+  });
+}
 
 /** Keep what the owner typed, for goal.mjs to check quotations against. Appended only here, by the harness's own hook. */
 function recordOwner(id, prompt) {
@@ -111,7 +127,13 @@ async function releaseIfFinished(id, cwd) {
     const { stateDir } = await import('./goal.mjs');
     const runs = JSON.parse(fs.readFileSync(path.join(stateDir(cwd), 'runs.json'), 'utf8'));
     const markedAt = Date.parse(fs.readFileSync(marker, 'utf8').trim()) - 1000;
-    if (!Array.isArray(runs) || !finished(runs, id, Number.isNaN(markedAt) ? 0 : markedAt)) return;
+    const reads = (r) => !INACTIVE.has(r.status) && (r.agent === id || (r.priorAgents ?? []).includes(id));
+    if (!Array.isArray(runs) || !doneSince(runs, id, Number.isNaN(markedAt) ? 0 : markedAt) || runs.some(reads)) return;
+    // This session's run finished and no active run reads its files: the next run starts clean, even while another session's
+    // run is active, so a finished run's words and effects never grant the next. Every caller marks again right after, so the
+    // new mark's time is later than the finished run and the next hook event does not clear the new words.
+    // ponytail: a run another session adopted from this one reads these files (its grants, its hand-back), so they stay until
+    // it ends and this session's next run sees them too; per-run files if that matters.
     for (const file of [marker, `${marker}.owner.jsonl`, `${marker}.effects.jsonl`]) fs.rmSync(file, { force: true });
   } catch {}
 }
@@ -131,10 +153,11 @@ function mark(id) {
 
 /** Release after a run acquired by this session since its mark finishes, with no run still active. */
 function finished(runs, id, markedAt) {
-  // Only a finished run releases the session: stopping one ("objective does not fit") must not open a way around it.
-  const mine = (r) => r.agent === id && Date.parse(r.adoptedAt ?? r.started) >= markedAt && (r.status === 'done' || r.status === 'dry-run');
-  return runs.some(mine) && !runs.some((r) => !INACTIVE.has(r.status));
+  return doneSince(runs, id, markedAt) && !runs.some((r) => !INACTIVE.has(r.status));
 }
+
+// Only a finished run releases the session: stopping one ("objective does not fit") must not open a way around it.
+const doneSince = (runs, id, markedAt) => runs.some((r) => r.agent === id && Date.parse(r.adoptedAt ?? r.started) >= markedAt && (r.status === 'done' || r.status === 'dry-run'));
 
 /** What the pipeline says about this call: 'worktree' (always denied), 'helper agent', 'command' or 'tracker write'
  *  (denied while no run is active), or null. Pure: it never needs the run registry. */
@@ -254,9 +277,9 @@ async function main() {
     // Only a run this session registered or adopted lends its grants: another session's run never does.
     const mine = active.filter((r) => r.agent === id);
     // A grant counts only while its quote is still the owner's words naming the target: runs.json can be edited by hand.
-    const covers = (r, target) => (r.grants ?? []).some((g) => (g.paths?.includes(target) || (target.startsWith('push:') && g.paths?.includes('push:*'))) && stands(r, g));
+    const covers = (r, target) => (r.grants ?? []).some((g) => (g.paths?.includes(target) || (target.startsWith('push:') && g.paths?.includes('push:*'))) && stands(r, g, target));
     const command = input.tool_name === 'Bash' ? String(input.tool_input?.command ?? '') : '';
-    const wanted = [...pushRemotes(command).map((remote) => `push:${remote}`), ...(PR_WRITE.test(plain(command)) || ghApiWrites(plain(command), /\/pulls\b/) || graphqlPrWrite(plain(command)) ? ['pr'] : [])];
+    const wanted = [...pushRemotes(command).map((remote) => `push:${remote}`), ...(PR_WRITE.test(plain(command)) || ghApiWrites(plain(command), /\/pulls\b/) || graphqlPrWrite(command) ? ['pr'] : [])];
     if (wanted.length && !mine.length) {
       deny(`to-auto: this session owns no active run, so ${wanted.join(', ')} has no grant: register its run (\`goal.mjs init\`) or take one over (\`goal.mjs adopt <slug> --agent ${id} --harness <name>\`) first.`);
       return;

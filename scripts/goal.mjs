@@ -716,7 +716,7 @@ export function ownerWords(entry, sessions = sessionsDir()) {
     for (const line of lines) {
       try {
         const { at, text } = JSON.parse(line);
-        if (typeof text === 'string' && text.trim()) kept.push({ source: `owner ${at}`, text });
+        if (typeof text === 'string' && text.trim()) kept.push({ source: `owner ${at}`, text, at });
       } catch { /* a torn line is no words */ }
     }
   }
@@ -733,7 +733,8 @@ export function ownerQuote(quote, words, minWords) {
   if (!q) return null;
   const whole = new RegExp(`(?<![\\w-])${q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w-])`);
   const short = q.split(' ').length < minWords;
-  return words.find(({ text }) => (short ? norm(text) === q : whole.test(norm(text))))?.source ?? null;
+  // flat, as prohibited reads it: a quote found here is one prohibited judges, and one spanning two list items is none.
+  return words.find(({ text }) => (short ? flat(text) === q : whole.test(flat(text))))?.source ?? null;
 }
 
 // What a grant's quotation must name for a target of each kind, beside the target itself.
@@ -745,30 +746,74 @@ const NAMES_ANY_REMOTE = /\b(?:any|every|all)\s+(?:of\s+the\s+)?remotes?\b|\bany
 const GRANT_TARGET = /^(?:push:(?:\*|[\w.-]+)|pr)$/;
 const reEscape = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
-// ponytail: a negation in the four words before the quote (same sentence) or in its first three words reads as a
-// prohibition; one further away ("do not, under any circumstances, push") still passes. The owner reads every grant at hand-back.
+// ponytail: a negation in the four words before the quote, in its first three words, or a bare one ("do not", "never") that
+// leads the sentence into it ("do not, under any circumstances, push") reads as a prohibition; wording past that ("I would
+// rather you did not push") still passes. The owner reads every grant at hand-back.
 const NEGATION = /\b(?:never|not|no|don't|dont|do not|without|avoid|stop|forbid\w*|mustn't|shouldn't|won't|can't|cannot)\b/;
+const ACTION = /\b(?:push\w*|publish\w*|prs?|pull requests?|merge requests?|ci|pipelines?|workflows?|migrations?|schema|edit\w*|chang\w*|touch\w*|open\w*|merg\w*)\b/;
+const SENTENCES = /[.!?;:]/;
+/** `text` normalized with a list item or a blank line kept as a sentence end, so each item of a bulleted prompt is its
+ *  own sentence while a hard-wrapped one stays whole ("never push\nto origin"). */
+const flat = (text) => norm(text.replace(/\n\s*\n|\n(?=[ \t]*(?:[-*+]|\d+[.)])\s)/g, ' ; '));
+/** Whether a clause says not to before it says what: "never push to lab", not "push to lab without waiting". */
+const negated = (c) => { const m = ACTION.exec(c); return NEGATION.test(m ? c.slice(0, m.index) : c); };
+/** Whether `lead` (a sentence up to some point) ends under a bare negation ("do not, ever,"): one of three words or fewer
+ *  carries over the clauses after it until one names an action or a `but` turns the sentence. */
+function leadingNegation(lead) {
+  let neg = false;
+  for (const [i, c] of lead.split(/(,|\bbut\b)/).entries()) {
+    if (i % 2) { if (c === 'but') neg = false; continue; }
+    if (ACTION.test(c)) neg = false;
+    else if (NEGATION.test(c) && c.trim().split(' ').length <= 3) neg = true;
+  }
+  return neg;
+}
 /** Whether every place the owner wrote `quote` says not to: "never push to origin" grants no `push:origin`. */
 function prohibited(quote, words) {
   const q = norm(quote);
   const at = new RegExp(`(?<![\\w-])${reEscape(q)}(?![\\w-])`, 'g');
   const reads = [];
   for (const { text } of words) {
-    const t = norm(text);
+    const t = flat(text);
     for (const m of t.matchAll(at)) {
-      const before = t.slice(0, m.index).split(/[.!?;:]/).at(-1).split(' ').filter(Boolean).slice(-4).join(' ');
-      reads.push(NEGATION.test(`${before} ${q.split(' ').slice(0, 3).join(' ')}`));
+      const sentence = t.slice(0, m.index).split(SENTENCES).at(-1);
+      const before = sentence.split(' ').filter(Boolean).slice(-4).join(' ');
+      reads.push(NEGATION.test(`${before} ${q.split(' ').slice(0, 3).join(' ')}`) || leadingNegation(sentence));
     }
   }
   return reads.length > 0 && reads.every(Boolean);
 }
 
-/** Whether a recorded grant still reads as the owner's words that name its targets and do not forbid them. The guard
- *  re-checks each grant in runs.json, which a hand edit could change; only goal.mjs grant writes one that stands. */
-export function grantStands(entry, g) {
+/** Whether `text` tells the run not to touch `target`: a clause that names it with a negation, or after one ("do not, ever, push to origin"). */
+function forbids(text, target) {
+  return flat(text).split(SENTENCES).some((sentence) => {
+    const parts = sentence.split(/(,|\bbut\b)/);
+    return parts.some((c, i) => i % 2 === 0 && forbidsNames(c, target, sentence) && (negated(c) || leadingNegation(parts.slice(0, i).join(''))));
+  });
+}
+/** Whether a clause names `target` for a prohibition: as a grant would; as a push to any remote or to none in particular
+ *  ("do not push"), which covers every remote; or by the remote alone in a sentence about pushing ("push to lab, not origin"). */
+// ponytail: "to <word>" reads as a destination, so "never push to github" leaves a push:origin grant standing.
+const forbidsNames = (c, target, sentence) => quoteNames(c, target) || (target.startsWith('push:') && NAMES_PUSH.test(sentence)
+  && ((NAMES_PUSH.test(c) && (NAMES_ANY_REMOTE.test(c) || !/\bto\b/.test(c))) || (target !== 'push:*' && new RegExp(`(?<![\\w-])${reEscape(target.slice(5).toLowerCase())}(?![\\w-])`).test(c))));
+
+/** The first owner message sent after the last one holding `quote` that forbids one of `targets`, or null: the owner's
+ *  latest word on a target wins, so "never push to origin" after a grant revokes it and saying it again lifts that. */
+function laterProhibition(quote, targets, words) {
+  const holds = (w) => Boolean(ownerQuote(quote, [w], 3));
+  // Only a message that asks renews: "never push to lab when green" holds the quote and forbids it.
+  const said = words.filter((w) => w.at && holds(w) && !prohibited(quote, [w])).map((w) => w.at).sort().at(-1);
+  return said ? words.find((w) => w.at > said && (targets.some((t) => forbids(w.text, t)) || (holds(w) && prohibited(quote, [w]))))?.source ?? null : null;
+}
+
+/** Whether a recorded grant still reads as the owner's words that name its targets and do not forbid them, nor `target`,
+ *  the one it is asked to cover now (`push:origin` under a `push:*` grant). The guard re-checks each grant in runs.json,
+ *  which a hand edit could change; only goal.mjs grant writes one that stands. */
+export function grantStands(entry, g, target = null) {
   if (typeof g?.quote !== 'string' || !Array.isArray(g.paths)) return false;
   const words = ownerWords(entry);
-  return Boolean(ownerQuote(g.quote, words, 3)) && !prohibited(g.quote, words) && g.paths.every((t) => quoteNames(g.quote, t));
+  const targets = target && !g.paths.includes(target) ? [...g.paths, target] : g.paths;
+  return Boolean(ownerQuote(g.quote, words, 3)) && !prohibited(g.quote, words) && !laterProhibition(g.quote, targets, words) && g.paths.every((t) => quoteNames(g.quote, t));
 }
 
 /** Whether the owner's quoted words name `target`: the path, its file name or a folder above it, or the word for its class. */
@@ -2150,7 +2195,7 @@ export function guardedKind(file) {
 // The kinds no ticket changes without a grant, planned or not; a top-level file needs one only once planning is over.
 const NEEDS_GRANT = new Set(['ci', 'migration']);
 // A grant counts only while it still quotes the owner naming the path: runs.json can be edited by hand.
-const grantFor = (entry, file) => (entry?.grants ?? []).find((g) => g.paths?.some((p) => claimCovers(p, claimRoot(file))) && grantStands(entry, g));
+const grantFor = (entry, file) => (entry?.grants ?? []).find((g) => g.paths?.some((p) => claimCovers(p, claimRoot(file))) && grantStands(entry, g, file));
 const grantHint = (slug, paths) => `if the owner's own words name it, record them with \`goal.mjs grant ${slug} ${paths.join(' ')} -- "<their words>"\` (checked against what the owner wrote); if none do, it is a blocker`;
 
 /**
@@ -2194,6 +2239,8 @@ export function grant(repo, slug, targets, quote) {
     const words = ownerWords(entry);
     const source = ownerQuote(quote, words, 3);
     if (source && prohibited(quote, words)) throw new Refusal(`where the owner wrote "${quote}" they said not to (never, don't, no, without...): a prohibition is no grant. Quote words that ask for it; without them it is a blocker for the hand-back`);
+    const revoked = source && laterProhibition(quote, targets, words);
+    if (revoked) throw new Refusal(`after writing "${quote}" the owner said not to (${revoked}): their latest word on a target wins. A grant needs them to ask for it again; until then it is a blocker for the hand-back`);
     if (!source) throw new Refusal(`"${quote}" is not something the owner wrote: a grant quotes at least three words in a row (or a whole message) from ${words[0].source === 'objective' ? 'the objective, the only owner text this harness keeps' : 'a message the owner sent this session'}. A decision or a reading the orchestrator wrote is never a grant; a target nobody granted is a blocker for the hand-back`);
     const unnamed = targets.filter((t) => !quoteNames(quote, t));
     if (unnamed.length) throw new Refusal(`the owner's words "${quote}" do not name ${unnamed.join(', ')}: a grant covers only what it names (the path, its file name or folder; CI, pipeline or workflow for CI files; migration or schema for migrations; push and the remote's name for \`push:<remote>\`, push and \"any remote\" for \`push:*\`; PR for \`pr\`). Unnamed, it is a blocker for the hand-back`);
@@ -2998,6 +3045,16 @@ const logsDir = (cwd) => path.join(git(cwd, ['rev-parse', '--path-format=absolut
  * worktree, so none gets dirty), ending in a footer that records the command, its exit code and the HEAD it ran at.
  * The receipt cites `{ path, sha256 }`; the receipt check re-reads the log, so a validation line is evidence, not prose.
  */
+const INTERPRETER = /^(?:sh|bash|zsh|dash|node|python3?|ruby|perl)$/;
+/** The file a shell command runs: its first word, or the word right after an interpreter. An option there (`sh -c`,
+ *  `sh -s`, `node --eval`, `python3 -m`) runs something else, so the command names no file. Quoted words keep their spaces. */
+// ponytail: a command that runs its script later in a pipeline or after `cd … &&` is refused; --script needs the file up front.
+function ranFile(command) {
+  const words = (command.match(/(?:'[^']*'|"[^"]*"|[^\s'"]+)+/g) ?? []).map((w) => w.replace(/'([^']*)'|"([^"]*)"/g, (_, a, b) => a ?? b));
+  const file = INTERPRETER.test(path.basename(words[0] ?? '')) ? words[1] : words[0];
+  return file && !file.startsWith('-') ? file : null;
+}
+
 export function runLogged(cwd, command, { at = null, mutation = null, script = null } = {}) {
   if (!command.trim()) throw new UsageError('run needs a command after --');
   refuseBlinded(cwd, 'Commit, `goal.mjs worktree return` this worktree, then `worktree get` it again: treehouse slots are then cut under the control plane.');
@@ -3016,7 +3073,9 @@ export function runLogged(cwd, command, { at = null, mutation = null, script = n
   let scratch = null;
   let setup = null;
   if (script !== null) {
-    if (!command.includes(script)) throw new UsageError(`--script ${script} is not in the command: --script names the file the command runs`);
+    const ran = ranFile(command);
+    const scratchRun = at !== null || mutation !== null;
+    if (!ran || (scratchRun && !path.isAbsolute(ran)) || path.resolve(cwd, ran) !== path.resolve(script)) throw new UsageError(`--script ${script} is not the file the command runs (${ran ?? 'none'}): the command starts with the file, or with sh, bash, node or python3 and then the file, no option between${scratchRun ? ', by its absolute path, since --at and --mutation run in a scratch tree' : ''}`);
     const text = fs.readFileSync(script, 'utf8');
     extra.script = sha256(text);
     preface += `goal.mjs run --script ${path.basename(script)} (sha256 ${extra.script}):\n${text}\n---\n`;

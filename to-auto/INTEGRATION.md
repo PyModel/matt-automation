@@ -67,6 +67,7 @@ The built-in [VECTOR intake](references/vector-intake.md) accepts workflow cards
 | loop-me | not used | Grills the user to specify their own recurring workflows | It designs loops with a human; a recurring `/to-auto` driven by `goal.mjs next` is the loop. |
 | software-factory | not used | Shared vocabulary for designing a remote software factory with the user (in-progress upstream, user-invoked only) | Design language for whiteboarding a factory, not a delivery step; `/to-auto` runs locally and keeps its own run, ticket and worktree terms. |
 | setup-ts-deep-modules | not used by default | User-invoked TypeScript setup (dependency-cruiser) | Only when the objective names it; then it is the objective, loaded by path, with its questions answered by kun. |
+| perfect-docs | not used by default | Target state for a library's documentation site, with automated checks that keep docs true to the code (in-progress upstream) | Only when the objective is a documentation site; then it is loaded by path as the standard the site is measured against. |
 | writing-beats | not used | Prose-writing workflow | Not software delivery. |
 | writing-fragments | not used | Prose-writing workflow | Not software delivery. |
 | writing-shape | not used | Prose-writing workflow | Not software delivery. |
